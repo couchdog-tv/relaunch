@@ -45,7 +45,7 @@
 # healthy). Once it's healthy, the launcher writes $LAUNCHER_HOME/versions/$LAUNCHER_APP_CODE/.good, which an app on
 # trial may watch for to know its trial is over: that name and place are part of the contract (README.md).
 #
-# Needs: a POSIX sh, openssl, tar and gzip, sed, sort, cp, date. Its own line endings must be LF.
+# Needs: a POSIX sh, openssl, tar and gzip, sed, grep, head, sort, cp, date. Its own line endings must be LF.
 set -u
 
 RELAUNCH_RELEASE=1.0.0
@@ -91,13 +91,21 @@ stop_if_asked() { if $stopping; then say "stopped before $LAUNCHER_APP started";
 
 # check SRC [CODE]: SRC's bundle.tar.gz and bundle.sig, copied off the data folder once into $work, the copy's signature
 # checked, and the copy unpacked into $work/app; then its bundle.info: this app's, with a code (CODE, when given), for a
-# runtime it has. True when it all checks out; else $why says what didn't.
+# runtime it has. True when it all checks out; else $why says what didn't, and $not_now is true when it's this machine's
+# fault (the key unreadable, no room to unpack), not the bundle's: then a kept version is left as it is.
 check() {
     why=
     newer_runtime=false
+    not_now=false
     rm -rf "$work"
-    if ! mkdir -p "$work/app"; then why="it can't be unpacked in $LAUNCHER_RUN"; return 1; fi
+    if ! mkdir -p "$work/app"; then why="it can't be unpacked in $LAUNCHER_RUN"; not_now=true; return 1; fi
     if [ ! -f "$1/bundle.tar.gz" ] || [ ! -f "$1/bundle.sig" ]; then why="it has no bundle.tar.gz and bundle.sig"; return 1; fi
+    # A key that can't be read (a wrong path, its permissions) would fail every signature: nothing kept is removed for it.
+    if ! openssl pkey -pubin -in "$LAUNCHER_PUBLIC_KEY" -noout >/dev/null 2>&1; then
+        why="the key it's checked with can't be read"
+        not_now=true
+        return 1
+    fi
     if ! cp "$1/bundle.tar.gz" "$work/bundle.tar.gz" || ! cp "$1/bundle.sig" "$work/bundle.sig"; then why="it can't be read"; return 1; fi
     if ! openssl base64 -d -A -in "$work/bundle.sig" -out "$work/bundle.sig.bin" 2>/dev/null ||
         ! openssl dgst -sha256 -verify "$LAUNCHER_PUBLIC_KEY" -signature "$work/bundle.sig.bin" "$work/bundle.tar.gz" >/dev/null 2>&1; then
@@ -110,7 +118,8 @@ check() {
     if [ "$(info "$work/app" name)" != "$LAUNCHER_APP" ]; then why="it's a bundle of $(info "$work/app" name), not $LAUNCHER_APP"
     elif ! number "$its"; then why="its bundle.info has no code"
     elif [ -n "${2:-}" ] && [ "$its" != "$2" ]; then why="it's version code $its, kept as $2"
-    elif ! number "${min:-0}" || [ "${min:-0}" -gt "$LAUNCHER_RUNTIME" ]; then why="it needs runtime ${min:-?}, and this one is $LAUNCHER_RUNTIME"; newer_runtime=true
+    elif ! number "$min"; then why="its bundle.info doesn't say which runtime it needs (minRuntime)"
+    elif [ "$min" -gt "$LAUNCHER_RUNTIME" ]; then why="it needs runtime $min, and this one is $LAUNCHER_RUNTIME"; newer_runtime=true
     fi
     [ -z "$why" ]
 }
@@ -160,6 +169,8 @@ choose() {
         fi
         # Genuine, for a newer runtime than this one (an older image taken since): kept for when a newer one comes.
         if $newer_runtime; then continue; fi
+        # This machine's fault, not the version's: said, and kept for when it can be checked.
+        if $not_now; then say "the version kept as $versions/$code can't be checked now: $why"; continue; fi
         record refused "$code" "$current_name" "the version kept as $versions/$code was removed: $why"
         rm -rf "${versions:?}/$code"
     done
@@ -201,6 +212,8 @@ wait_child() {
 say "relaunch $RELAUNCH_RELEASE, for $LAUNCHER_APP in $LAUNCHER_HOME"
 mkdir -p "$versions" 2>/dev/null || say "can't write $LAUNCHER_HOME: running what it was installed with, and no updates"
 while :; do
+    # A stop before the next version starts ends the launcher as stopped (143), not with the last app's exit code.
+    status=143
     stop_if_asked
     tidy
     take_staged

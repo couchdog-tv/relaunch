@@ -39,10 +39,11 @@ openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$T/other.pem"
 
 # version DIR CODE BEHAVIOUR [NAME] [MIN_RUNTIME]: a version of the pretend app, which, by BEHAVIOUR, becomes healthy
 # and runs until told to stop ($T/stop-<code>, as if to update) or signalled (good), never becomes healthy (never), or
-# stops at once (crash).
+# stops at once (crash). MIN_RUNTIME "none": its bundle.info doesn't say one.
 version() {
     mkdir -p "$1"
-    printf 'name=%s\ncode=%s\nversion=0.1.%s\nminRuntime=%s\n' "${4:-pretend}" "$2" "$2" "${5:-1}" > "$1/bundle.info"
+    printf 'name=%s\ncode=%s\nversion=0.1.%s\n' "${4:-pretend}" "$2" "$2" > "$1/bundle.info"
+    if [ "${5:-1}" != none ]; then echo "minRuntime=${5:-1}" >> "$1/bundle.info"; fi
     echo "$3" > "$1/behaviour"
     cat > "$1/app.sh" <<'EOF'
 trap 'exit 143' TERM
@@ -129,6 +130,15 @@ update 2
 waitfor "version 7's refusal" '[ "$(outcome version)" = 0.1.7 ]'
 outcome reason | grep -q "bundle of another" || fail "reason: $(outcome reason)"
 waitfor "version 2 to run again" '[ -f "$T/healthy-2" ]'
+
+# Refused: one whose bundle.info doesn't say which runtime it needs.
+stage 13 good "$T/key.pem" pretend none
+update 2
+waitfor "version 13's refusal" '[ "$(outcome version)" = 0.1.13 ]'
+[ "$(outcome result)" = refused ] || fail "version 13: $(outcome result)"
+outcome reason | grep -q "doesn't say which runtime it needs" || fail "reason: $(outcome reason)"
+waitfor "version 2 to run again" '[ -f "$T/healthy-2" ]'
+[ ! -d "$T/home/versions/13" ] || fail "version 13 was kept"
 
 # Two more good ones: the newest and the one before it are kept, older ones go.
 stage 8 good
@@ -225,6 +235,43 @@ waitfor "going back from version 11" '[ "$(outcome version)" = 0.1.11 ] && [ "$(
 took=$(($(date +%s) - began))
 [ "$took" -lt 12 ] || fail "the trial took $took s with a 4 s timeout"
 stop_launcher
+
+# An unreadable key: nothing can be checked, so what it was installed with runs, a staged bundle is refused, and nothing
+# kept is removed for it (the kept versions are tried again once the key reads).
+stage 14 good
+rm -f "$T/healthy-1" "$T/healthy-9"
+before=$(wc -l < "$T/log")
+start LAUNCHER_PUBLIC_KEY="$T/missing.pem"
+waitfor "the bundled version to run" '[ -f "$T/healthy-1" ]'
+[ "$(outcome result)" = refused ] || fail "the staged bundle: $(outcome result)"
+outcome reason | grep -q "the key it's checked with can't be read" || fail "reason: $(outcome reason)"
+[ -f "$T/home/versions/9/bundle.tar.gz" ] && [ -f "$T/home/versions/8/bundle.tar.gz" ] || fail "a kept version was removed for an unreadable key"
+tail -n "+$((before + 1))" "$T/log" | grep -q "versions/9 can't be checked now" || fail "the unchecked version 9 wasn't said"
+tail -n "+$((before + 1))" "$T/log" | grep -q "was removed" && fail "a version was removed for an unreadable key"
+stop_launcher
+# With the key back, version 9 runs again.
+start
+waitfor "version 9 to run with the key back" '[ -f "$T/healthy-9" ]'
+stop_launcher
+
+# A stop once the app has stopped for an update, while the bundle is taken in (its check slowed down): the launcher
+# ends as stopped (143), not with the app's own 0, so an on-failure restart policy starts it again.
+rm -f "$T/healthy-9"
+start PATH="$T/slow:$PATH"
+waitfor "version 9 to run" '[ -f "$T/healthy-9" ]'
+stage 15 good
+before=$(wc -l < "$T/log")
+update 9
+waitfor "the launcher to see the update" 'tail -n "+$((before + 1))" "$T/log" | grep -q "stopped with an update staged"'
+kill -TERM "$launcher_pid"
+set +e
+wait "$launcher_pid"
+code=$?
+set -e
+launcher_pid=
+[ "$code" = 143 ] || fail "stopped while taking in an update, the launcher ended with $code, not 143"
+[ ! -f "$T/healthy-15" ] || fail "version 15 started after the stop"
+rm -rf "$T/home/versions/15"
 
 # Stopping without an update staged: the launcher stops with the app's code, for the restart policy.
 rm -rf "$T/home/versions/9" "$T/home/versions/8"

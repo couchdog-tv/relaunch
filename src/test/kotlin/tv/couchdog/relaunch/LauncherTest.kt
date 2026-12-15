@@ -244,6 +244,28 @@ class LauncherTest {
         assertTrue(Files.exists(home.resolve("versions/2/bundle.tar.gz")), "what was taken in stays")
     }
 
+    /** Once the app has stopped (0) for an update, a stop before the next one starts ends it as stopped, not with 0. */
+    @Test
+    fun aStopAfterTheAppStoppedForAnUpdateEndsItAsStopped() {
+        whenRunning[1] = { stage(2); 0 }
+        val launcher = launcher()
+        onSay = { if (it.endsWith("stopped with an update staged")) launcher.stop() }
+        assertEquals(Launcher.STOPPED, launcher.run())
+        assertEquals(listOf(1), started.map { it.code })
+    }
+
+    /** A bundle whose bundle.info doesn't name the runtime it needs is refused, as the shell launcher refuses it. */
+    @Test
+    fun aBundleThatDoesntSayItsRuntimeIsRefused() {
+        val staging = Files.createDirectories(home.resolve(".staging.2"))
+        val info = "name=example\ncode=2\nversion=0.1.2\n".toByteArray()
+        write(staging, tarGz(listOf(Entry("./bundle.info", info), Entry("./behaviour", "good".toByteArray()))), appKeys)
+        Files.move(staging, home.resolve("staged"))
+        launcher().run()
+        assertEquals(listOf(1), started.map { it.code })
+        assertEquals("its bundle.info doesn't say which runtime it needs (minWindowsRuntime)", outcome()["reason"])
+    }
+
     @Test
     fun aStopDuringTheTrialIsPassedOnAndNeitherProvesNorRemovesIt() {
         keep(2, behaviour = "never")

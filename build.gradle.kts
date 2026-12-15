@@ -27,7 +27,9 @@ dependencies {
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
+// The tests run on Java 17, the oldest the jar promises (whatever runs Gradle), so a call that needs newer fails here.
 tasks.test {
+    javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(javaRelease) }
     useJUnitPlatform()
     testLogging {
         events("failed")

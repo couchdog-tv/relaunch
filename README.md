@@ -62,11 +62,18 @@ A gzipped tar, unpacked as the version's folder, with **`bundle.info`** in it, b
 unpacking the rest):
 
 ```
-name=example          the app's name: a launcher runs only its own app's bundles
-code=15               the version's code, an integer that only grows: newest wins
-version=1.5.0         the version as people read it
-minRuntime=1          the oldest runtime it runs on
+name=example
+code=15
+version=1.5.0
+minRuntime=1
 ```
+
+| Key | What it is |
+|---|---|
+| `name` | the app's name: a launcher runs only its own app's bundles |
+| `code` | the version's code, an integer that only grows: newest wins |
+| `version` | the version as people read it |
+| `minRuntime` | the oldest runtime it runs on ([The runtime number](#the-runtime-number)); a bundle that doesn't say is refused |
 
 `key=value` lines; the first of each key counts. An app on more than one platform may add a runtime key per platform
 (`minWindowsRuntime=1`) and point each launcher at its own (`LAUNCHER_RUNTIME_KEY`, below), so one bundle serves both
@@ -78,8 +85,9 @@ link, a device, or a name that leads out of the folder is refused.
 ```sh
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out update-key.pem    # once; a secret of the release workflow
 openssl pkey -in update-key.pem -pubout -out update-key.pub.pem                       # the public half, in the runtime
-openssl dgst -sha256 -sign update-key.pem bundle.tar.gz | openssl base64 -A > bundle.sig
-openssl base64 -d -A -in bundle.sig | openssl dgst -sha256 -verify update-key.pub.pem -signature /dev/stdin bundle.tar.gz
+openssl dgst -sha256 -sign update-key.pem bundle.tar.gz | openssl base64 -A > bundle.sig   # each release
+openssl base64 -d -A -in bundle.sig -out bundle.sig.bin                               # check it, as the launcher does
+openssl dgst -sha256 -verify update-key.pub.pem -signature bundle.sig.bin bundle.tar.gz
 ```
 
 Sign in the release workflow, from a secret only it can read (a protected environment), and check the signature
@@ -126,13 +134,15 @@ Each time it starts, and each time the app stops with a bundle staged:
 1. **Tidies up** what a stop or a power cut left half done: `$LAUNCHER_HOME/.download.*` and `.staging.*`, and its
    own unfinished take-ins in `versions/`.
 2. **Takes in a staged bundle** (`$LAUNCHER_HOME/staged/`, holding `bundle.tar.gz` and `bundle.sig`): checks the
-   signature, then `bundle.info`: this app's `name`, a `code`, a runtime it has. The copy it checked is kept as
+   signature, then `bundle.info`: this app's `name`, a `code`, and a runtime it says it needs and this one has. The copy it checked is kept as
    `versions/<code>/` (the bundle and its signature only, never unpacked there), renamed into place whole. The same
    code staged again is tried afresh. Anything else is refused. Either way `staged/` goes.
 3. **Runs the newest version it has**: the highest `code` among the kept versions that check out (each checked again,
    [The trust model](#the-trust-model)) and `LAUNCHER_BUNDLED`. So a newer image wins over older versions it updated
    itself to. A kept version that no longer checks out is said and removed; one for a newer runtime than this one is
-   left for when a newer runtime comes.
+   left for when a newer runtime comes. One that can't be checked through no fault of its own (the public key can't be
+   read, no room to unpack it) is said and left as it is: then what it was installed with runs, and nothing kept is
+   removed, so a wrong key path in a new image doesn't throw away every update.
 4. **Gives a new version its trial**: a version that hasn't been healthy here yet runs with `LAUNCHER_ON_TRIAL=true`.
    The health check runs every 2 seconds. If the app stops first, or isn't healthy within `LAUNCHER_HEALTH_TIMEOUT`
    seconds of its start (the checks' own time included: a check that hangs doesn't stretch the trial), it's stopped,
@@ -142,17 +152,22 @@ Each time it starts, and each time the app stops with a bundle staged:
 5. **Writes what came of a bundle** to `$LAUNCHER_HOME/outcome`, replaced whole:
 
    ```
-   result=rolled-back            installed, rolled-back or refused
-   version=1.6.0                 the bundle's version (empty when refused before it was unpacked)
-   from=1.5.0                    what ran before it (for rolled-back: what runs now)
+   result=rolled-back
+   version=1.6.0
+   from=1.5.0
    reason=it wasn't healthy within 180 seconds
-   at=1765800000                 seconds since 1970
+   at=1765800000
    ```
+
+   `result` is `installed`, `rolled-back` or `refused`; `version` the bundle's version (empty when it was refused
+   before it was unpacked); `from` what ran before it (for `rolled-back`, what runs now); `reason` in words; `at` in
+   seconds since 1970.
 
 6. **When the app stops**: with a bundle staged, back to 1, whatever its exit code (a crash too). Otherwise the launcher
    stops too, with the app's exit code, so the container's restart policy, systemd's `Restart=`, or the service's
    recovery starts it again. A stop the launcher is sent is passed on to the app; one that comes before the app runs
-   ends the launcher there, without starting it (exit code 143).
+   (at the first start, or between the app stopping for an update and the next version starting) ends the launcher
+   there, without starting it, with exit code 143.
 
 If `LAUNCHER_HOME` can't be written, it runs what it was installed with, and takes no updates.
 
@@ -165,8 +180,11 @@ name.
 end by itself: `curl -fsS -o /dev/null --max-time 5 http://127.0.0.1:8080/health`. Make it answer only for this app:
 with something else on the port, a check that any 2xx passes would prove a version that never started. The jar's
 `LAUNCHER_HEALTH_CODE_FIELD` closes that: the answer must say the trial version's own code
-(`{"versionCode":15}` with `versionCode`). With the shell launcher, write the check to do the same
-(`curl … | grep -q "\"versionCode\":$LAUNCHER_APP_CODE[,}]"`).
+(`{"versionCode":15}` with `versionCode`). With the shell launcher, write the check to do the same:
+
+```sh
+LAUNCHER_HEALTH_CHECK='curl -fsS --max-time 5 http://127.0.0.1:8080/health | grep -Eq "\"versionCode\": *$LAUNCHER_APP_CODE[,}]"'
+```
 
 ## The app's side
 
@@ -234,7 +252,7 @@ runtime comes.
 
 ## On Linux
 
-`relaunch.sh` needs a POSIX `sh`, `openssl`, `tar` with `gzip`, `sed`, `sort`, `cp` and `date`; it's tested under
+`relaunch.sh` needs a POSIX `sh`, `openssl`, `tar` with `gzip`, `sed`, `grep`, `head`, `sort`, `cp` and `date`; it's tested under
 `dash` and BusyBox `ash`. **Its file must keep LF line endings** (`*.sh text eol=lf` in `.gitattributes`): with CRLF it
 dies at once (`set: Illegal option -`), which a Windows checkout would give it.
 
@@ -243,7 +261,8 @@ dies at once (`set: Illegal option -`), which a Windows checkout would give it.
 ```dockerfile
 FROM eclipse-temurin:21-jre
 RUN apt-get update && apt-get install -y --no-install-recommends curl openssl tini && rm -rf /var/lib/apt/lists/*
-COPY app/ /app/                              # the bundle, unpacked, with its bundle.info
+# The version it's installed with: the bundle, unpacked, with its bundle.info.
+COPY app/ /app/
 COPY relaunch.sh /usr/local/bin/relaunch
 COPY update-key.pub.pem /etc/example/update-key.pem
 ENV LAUNCHER_RUNTIME=1 LAUNCHER_APP=example LAUNCHER_HOME=/data/launcher LAUNCHER_BUNDLED=/app \
@@ -270,8 +289,12 @@ KillMode=mixed
 ## On Windows
 
 Windows has no POSIX `sh`, and its services stop programs with Ctrl+C rather than signals, so there `relaunch.jar`
-does the same, step for step, with the same `LAUNCHER_HOME`, folders and `outcome`. It needs Java 17 or newer with the
-modules `java.base` and `jdk.unsupported` (for a `jlink`ed runtime). The differences:
+runs the app instead. It needs Java 17 or newer with the modules `java.base` and `jdk.unsupported` (for a `jlink`ed
+runtime).
+
+**What happens to a bundle is the same in both launchers**: the same steps, checks, refusals and reasons, the same
+`LAUNCHER_HOME`, `outcome` and `.good`, the same trial and the same exit codes, each tested in both. There are no
+differences in behaviour. What's Windows' own is how it's set up, and how it starts and stops the app:
 
 - **The command** is its own arguments: `java -jar relaunch.jar <the app's command…>`, run in the version's folder,
   its output the launcher's.
@@ -280,10 +303,6 @@ modules `java.base` and `jdk.unsupported` (for a `jlink`ed runtime). The differe
   read with a UTF-8 byte order mark taken off, comments skipped, one pair of quotes taken off), else the default. With
   `LAUNCHER_HEALTH_CODE_FIELD`, a version on trial is healthy only once the answer names its own code in that JSON
   field, so another program on the port (an old server left running, a second install) never proves it.
-- **A bundle must name its runtime**: one whose `bundle.info` lacks the `LAUNCHER_RUNTIME_KEY` key is refused (the
-  shell launcher reads a missing `minRuntime` as 0).
-- **The key, unreadable**: what it was installed with runs, and nothing kept is removed (a broken key would otherwise
-  refuse every version).
 - **Where it unpacks**: `LAUNCHER_RUN` defaults to `$LAUNCHER_HOME\run`, as a service account usually can write nowhere
   outside its data that others can't. Each start's version gets a new folder there, and the others are deleted as far
   as they can be: Windows can't delete a folder something still holds (a program the last version started, its working
@@ -298,8 +317,8 @@ modules `java.base` and `jdk.unsupported` (for a `jlink`ed runtime). The differe
 - **Backstops**: the launcher stops (asking its app first) once the process that started it (the service wrapper) has
   ended, since a crashed wrapper would otherwise leave a launcher and its app running with nothing to stop them. An app
   may do the same with its parent (the launcher): stop once that process has ended.
-- **One launcher per home**: it holds `launcher.lock` in `LAUNCHER_HOME` while it runs. One started while another
-  still holds it (a service started again while the last launcher is still ending) waits up to a minute, then ends
+- **One launcher per home**: it holds `launcher.lock` in `LAUNCHER_HOME` while it runs (on Linux, the container or
+  systemd already runs one at a time). One started while another still holds it (a service started again while the last launcher is still ending) waits up to a minute, then ends
   with 75, a failure, for the service to try again: two would unpack, take in and tidy over each other.
 - **Going back** from a version on trial ends it, and what it started, at once. Have the app write its files whole
   (write a temporary file, then rename it), so nothing is left half written.
@@ -340,8 +359,16 @@ modules `java.base` and `jdk.unsupported` (for a `jlink`ed runtime). The differe
   SYSTEM, Administrators and the service's account can read.
 - **Leftovers**: before an installer replaces files (an update, an uninstall), stop the service, then end any process
   still running from the install's own Java (a launcher or app left by a crash would hold `java.exe` and the port).
-  With Inno Setup, for example, in `PrepareToInstall`, after `net stop`: PowerShell's
-  `Get-CimInstance Win32_Process -Filter "Name='java.exe'" | Where-Object { $_.ExecutablePath -like '<app>\runtime\*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`.
+  In PowerShell, for an install in `C:\Program Files\Example`:
+
+  ```powershell
+  Stop-Service Example
+  Get-CimInstance Win32_Process -Filter "Name='java.exe'" |
+      Where-Object { $_.ExecutablePath -like 'C:\Program Files\Example\runtime\*' } |
+      ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+  ```
+
+  An Inno Setup installer can run the same from `PrepareToInstall`, and before it uninstalls.
 
 ## The trust model
 
@@ -397,10 +424,10 @@ Or commit the file into your repository unchanged and have CI check its checksum
 sh test/relaunch-test.sh                              # the shell launcher, under sh
 TEST_SH=dash dash test/relaunch-test.sh               # under dash
 TEST_SH="busybox ash" busybox ash test/relaunch-test.sh
-./gradlew check                                       # the Kotlin launcher's tests, and what its jar needs of Java
+./gradlew check                                       # the Kotlin tests (on Java 17, a Gradle toolchain), and what the jar needs
 ./gradlew relaunchJar                                 # build/dist/relaunch.jar
 ```
 
 Both launchers keep one behaviour, each with its own test of every way a bundle can go. CI runs the shell test under
-dash and BusyBox, and the Kotlin tests on Windows and Linux. A tag `v<version>` (matching `gradle.properties` and
-`relaunch.sh`, `tools/check-version.sh`) publishes the release. See [CONTRIBUTING.md](CONTRIBUTING.md).
+dash and BusyBox, and the Kotlin tests on Java 17 on Windows and Linux. A tag `v<version>` (matching
+`gradle.properties` and `relaunch.sh`, `tools/check-version.sh`) publishes the release. See [CONTRIBUTING.md](CONTRIBUTING.md).
