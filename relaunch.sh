@@ -106,13 +106,20 @@ check() {
         not_now=true
         return 1
     fi
-    if ! cp "$1/bundle.tar.gz" "$work/bundle.tar.gz" || ! cp "$1/bundle.sig" "$work/bundle.sig"; then why="it can't be read"; return 1; fi
+    if [ ! -r "$1/bundle.tar.gz" ] || [ ! -r "$1/bundle.sig" ]; then why="it can't be read"; return 1; fi
+    # Readable, so a copy that fails is this machine's (a full disk, a small tmpfs), not the bundle's.
+    if ! cp "$1/bundle.tar.gz" "$work/bundle.tar.gz" || ! cp "$1/bundle.sig" "$work/bundle.sig"; then
+        why="it can't be copied into $LAUNCHER_RUN"
+        not_now=true
+        return 1
+    fi
     if ! openssl base64 -d -A -in "$work/bundle.sig" -out "$work/bundle.sig.bin" 2>/dev/null ||
         ! openssl dgst -sha256 -verify "$LAUNCHER_PUBLIC_KEY" -signature "$work/bundle.sig.bin" "$work/bundle.tar.gz" >/dev/null 2>&1; then
         why="its signature isn't from the key this launcher trusts"
         return 1
     fi
-    if ! tar -xzof "$work/bundle.tar.gz" -C "$work/app"; then why="it doesn't unpack"; return 1; fi
+    # Signed, so a bundle that fails to unpack is far likelier this machine's fault (no room) than the bundle's.
+    if ! tar -xzof "$work/bundle.tar.gz" -C "$work/app"; then why="it can't be unpacked in $LAUNCHER_RUN"; not_now=true; return 1; fi
     its=$(info "$work/app" code)
     min=$(info "$work/app" minRuntime)
     if [ "$(info "$work/app" name)" != "$LAUNCHER_APP" ]; then why="it's a bundle of $(info "$work/app" name), not $LAUNCHER_APP"

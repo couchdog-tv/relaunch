@@ -254,6 +254,31 @@ start
 waitfor "version 9 to run with the key back" '[ -f "$T/healthy-9" ]'
 stop_launcher
 
+# No room to check a kept version (a full disk, a small tmpfs): a cp or a tar that fails, through no fault of the
+# bundle. Nothing kept is removed; what it was installed with runs.
+mkdir -p "$T/fail-cp" "$T/fail-tar"
+cat > "$T/fail-cp/cp" <<EOF
+#!/bin/sh
+case "\$1" in */versions/*) echo "cp: No space left on device" >&2; exit 1 ;; esac
+exec $(command -v cp) "\$@"
+EOF
+cat > "$T/fail-tar/tar" <<'EOF'
+#!/bin/sh
+echo "tar: No space left on device" >&2
+exit 2
+EOF
+chmod +x "$T/fail-cp/cp" "$T/fail-tar/tar"
+for shim in fail-cp fail-tar; do
+    rm -f "$T/healthy-1" "$T/healthy-9"
+    before=$(wc -l < "$T/log")
+    start PATH="$T/$shim:$PATH"
+    waitfor "the bundled version to run with $shim" '[ -f "$T/healthy-1" ]'
+    [ -f "$T/home/versions/9/bundle.tar.gz" ] && [ -f "$T/home/versions/8/bundle.tar.gz" ] || fail "a kept version was removed with $shim"
+    tail -n "+$((before + 1))" "$T/log" | grep -q "versions/9 can't be checked now" || fail "the unchecked version 9 wasn't said with $shim"
+    tail -n "+$((before + 1))" "$T/log" | grep -q "was removed" && fail "a version was removed with $shim"
+    stop_launcher
+done
+
 # A stop once the app has stopped for an update, while the bundle is taken in (its check slowed down): the launcher
 # ends as stopped (143), not with the app's own 0, so an on-failure restart policy starts it again.
 rm -f "$T/healthy-9"
