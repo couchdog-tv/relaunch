@@ -1,0 +1,11 @@
+# The launcher dies at once with CRLF endings ("set: Illegal option -"), and a Windows checkout would give it them.
+* text=auto
+*.sh text eol=lf
+gradlew text eol=lf
+*.pem text eol=lf
+*.kts text eol=lf
+*.kt text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.bat text eol=crlf
+*.jar binary
