@@ -1,0 +1,100 @@
+name: CI
+
+# Actions are pinned by commit, the tag beside each.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    name: relaunch.sh under ${{ matrix.shell }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shell: dash
+            container: ''
+            run: TEST_SH=dash dash test/relaunch-test.sh
+          - shell: busybox ash
+            # Alpine: sh, sed, grep, head, sort, tar, cp and date all BusyBox's, as in a small image.
+            container: alpine:3.20
+            run: TEST_SH="busybox ash" busybox ash test/relaunch-test.sh
+    container: ${{ matrix.container || null }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install openssl (Alpine)
+        if: matrix.container != ''
+        run: apk add --no-cache openssl
+      - name: Check the version is said the same everywhere
+        run: sh tools/check-version.sh
+      - name: The launcher's test
+        run: ${{ matrix.run }}
+
+  kotlin:
+    name: relaunch.jar on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # 17 for the tests (the oldest Java the jar promises, through Gradle's toolchain), 21 to run Gradle.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            21
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - name: Tests on Java 17, and what the jar needs of a runtime
+        run: ./gradlew check relaunchJar
+
+  # What a release builds (release.yml's build job), up to the hand-over to the job that publishes, which a tag alone runs.
+  package:
+    needs: [shell, kotlin]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - name: Build
+        run: |
+          sh tools/check-version.sh
+          ./gradlew relaunchJar
+          mkdir dist
+          cp relaunch.sh build/dist/relaunch.jar dist/
+          (cd dist && sha256sum relaunch.sh relaunch.jar > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  handed-over:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - run: cd dist && sha256sum --check SHA256SUMS
